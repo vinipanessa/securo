@@ -575,6 +575,34 @@ export default function TransactionsPage() {
     }),
   })
 
+  const showRecurringProjections = viewMode === 'list' && recurringOn && page === 1
+    && !noAccounts && !!monthFromRange(filterFrom, filterTo)
+    && !onlyUnread && !filterLinkedCardIds.length && !filterPayee && !filterGroupId
+    && !filterStatus && !filterUnpaid && !filterFlag && !filterReimbursement && !tagFilters.length
+  const { data: recurringProjectionCalendar, isFetching: recurringProjectionFetching, refetch: refetchRecurringProjections } = useQuery({
+    queryKey: ['transactions', 'calendar', steppedMonth, effectiveAccountIds, 'reporting'],
+    enabled: showRecurringProjections,
+    queryFn: () => transactions.calendar({
+      month: `${steppedMonth}-01`,
+      account_ids: effectiveAccountIds.length ? effectiveAccountIds : undefined,
+      date_basis: 'reporting',
+    }),
+  })
+  const projectedSearch = searchQuery.trim().toLocaleLowerCase()
+  const recurringProjections = showRecurringProjections
+    ? recurringProjectionCalendar?.days.filter((day) => day.in_month)
+      .flatMap((day) => day.items)
+      .filter((item) => item.kind === 'projected' && item.recurring_id
+        && (!hideIgnored || !item.is_ignored)
+        && (!filterType || (filterType === 'transfer' ? item.is_transfer : item.type === filterType))
+        && (!filterCategoryIds.length || (item.category_id && filterCategoryIds.includes(item.category_id)))
+        && (!filterUncategorized || !item.category_id)
+        && (!filterMinAmount || Math.abs(item.amount) >= Number(filterMinAmount))
+        && (!filterMaxAmount || Math.abs(item.amount) <= Number(filterMaxAmount))
+        && (!projectedSearch || item.description.toLocaleLowerCase().includes(projectedSearch)))
+      .sort((a, b) => b.date.localeCompare(a.date)) ?? []
+    : []
+
   // Publish the active filters + result count to the global chat panel.
   // The agent uses this so "what about THIS list?" / "soma essas" /
   // "categorize these" resolve against the filtered view, not the user's
@@ -1755,12 +1783,16 @@ export default function TransactionsPage() {
             onRefresh={noAccounts ? undefined : () => {
               void refreshTransactionsView({
                 viewMode,
-                refetchList: refetch,
+                refetchList: async () => {
+                  if (!showRecurringProjections) return refetch()
+                  const [listResult, projectionResult] = await Promise.all([refetch(), refetchRecurringProjections()])
+                  return listResult.isError ? listResult : projectionResult
+                },
                 refetchCalendar,
                 onError: (message) => toast.error(message),
               })
             }}
-            refreshing={viewMode === 'calendar' ? calendarFetching : isFetching}
+            refreshing={viewMode === 'calendar' ? calendarFetching : isFetching || recurringProjectionFetching}
             testId="transactions-page-actions"
           />
         }
@@ -1939,8 +1971,32 @@ export default function TransactionsPage() {
         </div>
       )}
 
+      {recurringProjections.length > 0 && (
+        <ul className="mb-4 divide-y divide-border rounded-xl border border-border bg-card">
+          {recurringProjections.map((item) => (
+            <li key={`${item.recurring_id}-${item.date}`} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="break-words font-medium">{item.description}</span>
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                    {t('transactions.projected')}
+                  </span>
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  <time dateTime={item.date}>{new Date(item.date + 'T00:00:00').toLocaleDateString(dateLocale)}</time>
+                  {item.account_name && <span> · {item.account_name}</span>}
+                </div>
+              </div>
+              <span className="shrink-0 tabular-nums">
+                {mask(ltrAmount((item.type === 'credit' ? '+' : '−') + formatCurrency(Math.abs(item.amount), item.currency, locale)))}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
       {/* Table / Mobile Cards */}
-      {viewMode === 'list' && (
+      {viewMode === 'list' && (isLoading || filteredItems.length > 0 || recurringProjections.length === 0) && (
       <div className="bg-card rounded-xl border border-border shadow-sm overflow-hidden mb-4">
         {isLoading ? (
           <div className="p-6 space-y-3">
