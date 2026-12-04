@@ -152,6 +152,8 @@ async def create_recurring_transaction(
     workspace_id: uuid.UUID,
     user_id: uuid.UUID,
     data: RecurringTransactionCreate,
+    *,
+    generate_ahead: bool = False,
 ) -> RecurringTransaction:
     await _verify_account_in_workspace(session, workspace_id, data.account_id)
     await _verify_category_in_workspace(session, workspace_id, data.category_id)
@@ -231,7 +233,13 @@ async def create_recurring_transaction(
         date_field="start_date",
         allow_fetch=False,
     )
-    await session.commit()
+    if generate_ahead and recurring.auto_generate:
+        await generate_pending(
+            session, user_id, workspace_id=workspace_id,
+            generate_ahead=True, recurring_id=recurring.id,
+        )
+    else:
+        await session.commit()
     await session.refresh(recurring, ["category_lines"])
     await session.refresh(recurring)
     return recurring
@@ -673,10 +681,14 @@ async def generate_pending(
     up_to: Optional[date] = None,
     include_manual: bool = False,
     workspace_id: Optional[uuid.UUID] = None,
+    *,
+    generate_ahead: bool = False,
+    recurring_id: Optional[uuid.UUID] = None,
 ) -> int:
-    """Generate transactions for all pending recurring transactions up to a given date.
-    If up_to is None, defaults to today. This allows the dashboard to pre-generate
-    transactions for future months when the user navigates ahead.
+    """Generate recurring transactions, optionally through the end of their schedule.
+
+    Without an explicit cutoff, generation normally stops at today. Advance
+    generation uses the schedule end date or a rolling twelve-month horizon.
 
     Schedules with auto_generate off are left alone unless include_manual is
     set: the hourly task must never materialize them, while the Generate
@@ -691,7 +703,8 @@ async def generate_pending(
     # release the workspaces held below while the loop still writes.
     with rates_in_callers_transaction():
         return await _generate_pending(
-            session, user_id, up_to, include_manual, workspace_id
+            session, user_id, up_to, include_manual, workspace_id,
+            generate_ahead and up_to is None, recurring_id,
         )
 
 
@@ -701,6 +714,8 @@ async def _generate_pending(
     up_to: Optional[date],
     include_manual: bool,
     workspace_id: Optional[uuid.UUID],
+    generate_ahead: bool,
+    recurring_id: Optional[uuid.UUID],
 ) -> int:
     # Unattended runs only touch schedules that opted in to auto-generation,
     # and nothing is written into a suspended workspace (ADR 0052).
@@ -712,6 +727,8 @@ async def _generate_pending(
         generation_filter = and_(
             generation_filter, RecurringTransaction.workspace_id == workspace_id
         )
+    if recurring_id is not None:
+        generation_filter = and_(generation_filter, RecurringTransaction.id == recurring_id)
     # A person's recurring rows may live in several workspaces, and each
     # workspace keeps its own calendar, so "today" is resolved per workspace.
     # The query is bounded by the latest of those days and the loop below
@@ -732,7 +749,11 @@ async def _generate_pending(
         for ws_id in workspace_ids:
             cutoffs[ws_id] = today_in(await get_workspace_timezone(session, ws_id))
         if not cutoffs:
+            if recurring_id is not None:
+                await session.commit()
             return 0
+        if generate_ahead:
+            cutoffs = {ws_id: _advance_months(day, 12, day.day) for ws_id, day in cutoffs.items()}
         latest_cutoff = max(cutoffs.values())
     else:
         latest_cutoff = up_to
@@ -744,6 +765,7 @@ async def _generate_pending(
             RecurringTransaction.is_active == True,
             generation_filter,
             or_(
+                RecurringTransaction.end_date.is_not(None) if generate_ahead else False,
                 and_(
                     RecurringTransaction.weekend_adjustment == "previous_friday",
                     RecurringTransaction.next_occurrence <= latest_cutoff + timedelta(days=2),
@@ -754,6 +776,7 @@ async def _generate_pending(
                 ),
             ),
         )
+        .order_by(RecurringTransaction.workspace_id, RecurringTransaction.id)
     )
     recurring_list = list(result.scalars().all())
 
@@ -792,6 +815,11 @@ async def _generate_pending(
             )
         if not held[recurring.workspace_id]:
             continue
+        recurring = await get_recurring_transaction(
+            session, recurring.id, recurring.workspace_id, for_update=True
+        )
+        if recurring is None or not recurring.is_active or (not include_manual and not recurring.auto_generate):
+            continue
         account = await session.get(Account, recurring.account_id)
         # Sync can move the account to another workspace. Nothing this bill
         # generates may land there, so it waits, pointer untouched, until the
@@ -805,14 +833,15 @@ async def _generate_pending(
         if (category_id, recurring.workspace_id) not in own_categories:
             category_id = None
         cutoff = up_to or cutoffs.get(recurring.workspace_id) or app_today()
-        # Generate while the effective date is due. The nominal pointer remains
-        # authoritative and is the only date used for schedule advancement and
-        # end-date evaluation.
+        # The end date limits the nominal schedule, including occurrences
+        # shifted into the next month by weekend adjustment.
+        generate_through_end = generate_ahead and recurring.end_date is not None
+        # The nominal pointer drives schedule advancement and end-date checks.
         while True:
             effective_occurrence = adjust_weekend_date(
                 recurring.next_occurrence, recurring.weekend_adjustment
             )
-            if effective_occurrence > cutoff:
+            if not generate_through_end and effective_occurrence > cutoff:
                 break
             if recurring.end_date and recurring.next_occurrence > recurring.end_date:
                 recurring.is_active = False
@@ -831,10 +860,8 @@ async def _generate_pending(
                 # A split bill hands its parts to an uncategorized charge.
                 await category_line_service.apply_template_split(session, existing_real, recurring)
             else:
-                # Only occurrences that already came due reach this point, so
-                # the row is a charge that happened rather than a forecast.
-                # Whether to trust that depends on who else writes to the
-                # account:
+                # The account's source determines whether a generated ledger
+                # entry needs bank confirmation:
                 #
                 # Bank-synced: the incoming charge often fails to match this
                 # placeholder, and two posted rows for one charge inflate the

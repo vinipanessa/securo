@@ -104,7 +104,7 @@ async def create_recurring_transaction(
 ):
     try:
         return await recurring_transaction_service.create_recurring_transaction(
-            session, ctx.workspace.id, ctx.user_id, data
+            session, ctx.workspace.id, ctx.user_id, data, generate_ahead=True
         )
     except recurring_transaction_service.RecurringConflictError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
@@ -156,6 +156,6 @@ async def generate_recurring_transactions(
     # auto-generate toggle is off; the hourly task skips those. It is scoped
     # to the workspace this request was authorized to write to.
     count = await recurring_transaction_service.generate_pending(
-        session, ctx.user_id, include_manual=True, workspace_id=ctx.workspace.id
+        session, ctx.user_id, include_manual=True, workspace_id=ctx.workspace.id, generate_ahead=True
     )
     return {"generated": count}

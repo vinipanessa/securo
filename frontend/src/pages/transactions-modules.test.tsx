@@ -13,7 +13,7 @@ import { renderWithProviders, t } from '@/test/utils'
 import type { Transaction } from '@/types'
 
 const api = vi.hoisted(() => ({
-  transactions: { list: vi.fn(), calendar: vi.fn(), update: vi.fn(), delete: vi.fn(), create: vi.fn(), bulkFlag: vi.fn() },
+  transactions: { list: vi.fn(), update: vi.fn(), delete: vi.fn(), create: vi.fn(), bulkFlag: vi.fn() },
   categories: { list: vi.fn(), listIncludingHidden: vi.fn() },
   categoryGroups: { list: vi.fn() },
   accounts: {
@@ -75,7 +75,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   modules.off = []
   api.transactions.list.mockResolvedValue({ items: [ROW], total: 1, page: 1, limit: 50 })
-  api.transactions.calendar.mockResolvedValue({ days: [] })
   api.categories.list.mockResolvedValue([])
   api.categories.listIncludingHidden.mockResolvedValue([])
   api.categoryGroups.list.mockResolvedValue([])
@@ -111,29 +110,6 @@ describe('transactions with modules off', () => {
     expect(api.groups.list).not.toHaveBeenCalled()
     expect(api.groups.get).not.toHaveBeenCalled()
     expect(api.recurring.list).not.toHaveBeenCalled()
-  })
-
-  it('shows only projected recurring items for the selected month in the list', async () => {
-    const projected = {
-      kind: 'projected', recurring_id: 'rent', date: '2027-01-12',
-      description: 'Future rent', type: 'debit', amount: 900, currency: 'BRL',
-    }
-    api.transactions.list.mockResolvedValue({ items: [], total: 0, page: 1, limit: 50 })
-    api.transactions.calendar.mockResolvedValue({
-      days: [
-        { in_month: true, items: [projected, { ...projected, recurring_id: null, description: 'Other forecast' }] },
-        { in_month: false, items: [{ ...projected, description: 'Outside month' }] },
-      ],
-    })
-    renderWithProviders(<TransactionsPage />, {
-      route: '/transactions?from=2027-01-01&to=2027-01-31', path: '/transactions',
-    })
-
-    await screen.findByText('Future rent')
-    expect(screen.getByText(t('transactions.projected'))).toBeInTheDocument()
-    expect(api.transactions.calendar).toHaveBeenCalledWith(expect.objectContaining({ month: '2027-01-01' }))
-    expect(screen.queryByText('Other forecast')).not.toBeInTheDocument()
-    expect(screen.queryByText('Outside month')).not.toBeInTheDocument()
   })
 
   // Adding to a group and creating a rule go through those modules' routes.

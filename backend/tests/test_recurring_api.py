@@ -11,6 +11,7 @@ from app.models.recurring_transaction import RecurringTransaction
 from app.models.transaction import Transaction
 from app.models.workspace import Workspace
 from app.services import recurring_transaction_service
+from app.tasks import recurring_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -20,8 +21,16 @@ def frozen_recent_calendar(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_recurring_transaction(client, auth_headers, test_categories, test_account):
-    """Creating a recurring transaction sets next_occurrence to start_date."""
+@pytest.mark.parametrize(("synced", "status"), [(False, "posted"), (True, "pending")])
+async def test_create_recurring_transaction(
+    client, auth_headers, test_categories, test_account, session, monkeypatch, synced, status
+):
+    """Creation writes dated ledger entries and extends the horizon without duplicates."""
+    if not synced:
+        test_account.connection_id = None
+        await session.commit()
+    today = date(2026, 7, 15)
+    monkeypatch.setattr(recurring_transaction_service, "today_in", lambda _: today)
     response = await client.post(
         "/api/recurring-transactions",
         json={
@@ -30,7 +39,7 @@ async def test_create_recurring_transaction(client, auth_headers, test_categorie
             "currency": "BRL",
             "type": "debit",
             "frequency": "monthly",
-            "start_date": "2026-03-01",
+            "start_date": "2026-08-01",
             "category_id": str(test_categories[0].id),
             "account_id": str(test_account.id),
         },
@@ -42,8 +51,55 @@ async def test_create_recurring_transaction(client, auth_headers, test_categorie
     assert data["frequency"] == "monthly"
     assert data["is_active"] is True
     assert data["weekend_adjustment"] == "none"
-    # next_occurrence should be start_date since skip_first not set
-    assert data["next_occurrence"] == "2026-03-01"
+    assert data["next_occurrence"] == "2027-08-01"
+
+    async def occurrences():
+        return (await session.scalars(
+            select(Transaction)
+            .where(Transaction.recurring_transaction_id == uuid.UUID(data["id"]))
+            .order_by(Transaction.date)
+        )).all()
+
+    entries = await occurrences()
+    assert len(entries) == 12
+    assert entries[0].date == date(2026, 8, 1)
+    assert entries[-1].date == date(2027, 7, 1)
+    assert all(row.status == status for row in entries)
+
+    assert (await client.post("/api/recurring-transactions/generate", headers=auth_headers)).json() == {
+        "generated": 0
+    }
+    today = date(2026, 8, 15)
+    assert await recurring_tasks._generate_in(session) == 1
+    entries = await occurrences()
+    assert len(entries) == 13
+    assert entries[-1].date == date(2027, 8, 1)
+
+
+@pytest.mark.asyncio
+async def test_create_recurring_generates_through_end_date(client, auth_headers, test_account, session, monkeypatch):
+    monkeypatch.setattr(recurring_transaction_service, "today_in", lambda _: date(2026, 7, 15))
+    response = await client.post(
+        "/api/recurring-transactions",
+        json={
+            "description": "Dated contract",
+            "amount": 39.90,
+            "type": "debit",
+            "frequency": "yearly",
+            "start_date": "2027-08-01",
+            "end_date": "2028-08-01",
+            "weekend_adjustment": "next_monday",
+            "account_id": str(test_account.id),
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 201, response.text
+    dates = (await session.scalars(
+        select(Transaction.date)
+        .where(Transaction.recurring_transaction_id == uuid.UUID(response.json()["id"]))
+        .order_by(Transaction.date)
+    )).all()
+    assert dates == [date(2027, 8, 2), date(2028, 8, 1)]
 
 
 @pytest.mark.asyncio
@@ -61,6 +117,7 @@ async def test_create_recurring_with_skip_first(client, auth_headers, test_categ
             "skip_first": True,
             "category_id": str(test_categories[0].id),
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
@@ -86,6 +143,7 @@ async def test_create_recurring_skip_first_monthly(client, auth_headers, test_ac
             "start_date": "2026-01-15",
             "skip_first": True,
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
@@ -109,6 +167,7 @@ async def test_create_recurring_skip_first_quarterly(client, auth_headers, test_
             "start_date": "2026-01-31",
             "skip_first": True,
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
@@ -148,6 +207,7 @@ async def test_create_recurring_skip_first_new_frequencies(
             "start_date": start_date,
             "skip_first": True,
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
@@ -200,13 +260,14 @@ async def test_generate_pending_creates_transactions(client, auth_headers, test_
             "frequency": "weekly",
             "start_date": "2026-02-01",
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
     assert create_resp.status_code == 201
     rec_id = create_resp.json()["id"]
 
-    # Generate pending — should create multiple transactions up to today
+    # Generate pending includes manually managed schedules.
     gen_resp = await client.post(
         "/api/recurring-transactions/generate",
         headers=auth_headers,
@@ -415,6 +476,7 @@ async def test_weekend_adjustment_create_read_and_update(
             "start_date": "2026-08-01",
             "weekend_adjustment": "previous_friday",
             "account_id": str(test_account.id),
+            "auto_generate": False,
         },
         headers=auth_headers,
     )
@@ -1181,6 +1243,7 @@ async def test_source_on_the_start_date_covers_the_first_occurrence(
         source_transaction_id=str(source.id),
     )
     payload.pop("skip_first")
+    payload["auto_generate"] = False
 
     response = await client.post(
         "/api/recurring-transactions", json=payload, headers=auth_headers

@@ -64,7 +64,7 @@ async def _generate_in(session: AsyncSession) -> int:
     for user_id in user_ids:
         try:
             count = await recurring_transaction_service.generate_pending(
-                session, user_id, workspace_id=workspace_id
+                session, user_id, workspace_id=workspace_id, generate_ahead=True
             )
         except Exception:
             await session.rollback()
